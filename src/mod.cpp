@@ -207,6 +207,45 @@ constexpr uintptr_t crime_incident_pending_offset = 0x56F4;
 constexpr code_signature crime_reset_signature = {
     crime_reset_rva, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x31, 0xFF, 0x31, 0xD2, 0x48, 0x89}};
 using crime_reset_fn = void (*)(uintptr_t state);
+// Set wanted level. 0x009B1520 gives the score at which a level (1 to 6) starts; 0x009B1440 walks
+// them from 6 down and takes the first one the score reaches.
+constexpr uintptr_t crime_threshold_rva = 0x009B1520;   // int32 (int32 level)
+constexpr code_signature crime_threshold_signature = {
+    crime_threshold_rva, {0x48, 0x83, 0xEC, 0x28, 0xE8, 0xB7, 0xA7, 0x59, 0x00, 0x48, 0x85, 0xC0}};
+using crime_threshold_fn = int32_t (*)(int32_t level);
+// The title has a routine of its own that lifts a ped's score to a minimum (0x02DB6770). It files
+// a crime of the kind 0xAF074F6D against the ped, adds the missing score to that crime's record,
+// writes the score and, when a chase is running, the chase's score too. Set wanted level does the
+// same steps with a score of its choosing. The routine is checked whole (FNV-1a of its 0x181
+// bytes), which also vouches for the addresses of the calls taken from it.
+constexpr uintptr_t crime_raise_rva = 0x02DB6770;
+constexpr size_t crime_raise_size = 0x181;
+constexpr uint32_t crime_raise_hash = 0x5A9FBACF;
+constexpr uint32_t forced_crime_kind = 0xAF074F6D;
+constexpr uintptr_t crime_event_construct_rva = 0x05834D60; // void (event*), an event is 0x180 bytes
+constexpr uintptr_t crime_event_fill_rva = 0x05750F80;      // void (event*, kind, culprit*, victim*, a, b)
+constexpr uintptr_t crime_event_place_rva = 0x04DC3790;     // void (const vec4* in, vec4* out)
+constexpr uintptr_t crime_event_send_rva = 0x01DD72B0;      // void (event*, witness*)
+constexpr uintptr_t crime_forced_record_rva = 0x05894A90;   // record* (crime_state*), the 0xAF074F6D one
+constexpr uintptr_t crime_set_score_rva = 0x01ABE650;       // void (crime_state*, int32 score), clamped
+constexpr uintptr_t crime_chase_slot_rva = 0x00081740;      // uint32* (crime_state*, uint32 which)
+constexpr uint32_t crime_chase_slot_main = 0x11CA4541;
+constexpr uintptr_t chase_from_ref_rva = 0x00E4F370;        // chase* (uint32 ref, bool also_ended)
+constexpr uintptr_t chase_set_score_rva = 0x0595D3A0;       // void (chase*, int32 score)
+constexpr uintptr_t chase_score_offset = 0xB1F0;
+constexpr uintptr_t crime_event_flags_offset = 0xE0;
+constexpr uintptr_t crime_event_place_offset = 0x140;
+constexpr uintptr_t crime_record_score_offset = 0x158;
+constexpr uintptr_t entity_place_offset = 0x70;
+using crime_event_construct_fn = void (*)(void* event);
+using crime_event_fill_fn = void (*)(void* event, uint32_t kind, uintptr_t culprit, uintptr_t victim, uint64_t a, uint64_t b);
+using crime_event_place_fn = void (*)(const void* in, void* out);
+using crime_event_send_fn = void (*)(void* event, uintptr_t witness);
+using crime_forced_record_fn = uintptr_t (*)(uintptr_t state);
+using crime_set_score_fn = void (*)(uintptr_t state, int32_t score);
+using crime_chase_slot_fn = uint32_t* (*)(uintptr_t state, uint32_t which);
+using chase_from_ref_fn = uintptr_t (*)(uint32_t ref, uint8_t also_ended);
+using chase_set_score_fn = void (*)(uintptr_t chase, int32_t score);
 // A chase in progress is an object of its own, the police incident the state's +0x56F0 refers to.
 // The stars and the face, clothes and gun icons on the HUD follow it: with the player's level at 0
 // and every new crime dropped, a chase that had already begun kept its two stars. 0x052FB8A0 turns
@@ -487,6 +526,15 @@ constexpr const char* wanted_setting_descriptions[3] = {
 // True while the police are after the player or know them where they stand: a level or score, a
 // chase attached, an officer's sighting, or a heat zone that recognises them (bit 3 of +0xCC8D).
 bool wanted_police_engaged = false;
+// Set wanted level: the menu thread asks, the title thread does it at the player's next publish.
+constexpr int wanted_level_max = 5; // the score is capped just under what level 6 asks for
+bool wanted_level_bound = false;
+int wanted_level_choice = 1;
+std::atomic<int> wanted_level_request{-1};
+std::atomic<int> wanted_level_outcome{0}; // 0 nothing to report, 1 done, 2 no score for it, 3 already there
+std::atomic<int> wanted_level_score{0};
+std::atomic<int> wanted_level_filed{0}; // 0 no crime was needed, 1 filed, 2 filed but no record came of it
+std::atomic<int> wanted_level_chase{0}; // a chase was running and got the score too
 std::atomic<uint32_t> wanted_cleared{0};
 crime_publish_fn original_crime_publish = nullptr;
 crime_set_level_fn original_crime_set_level = nullptr;
@@ -586,6 +634,7 @@ enum class action {
     god_mode,
     unlimited_ammo,
     wanted_mode,
+    set_wanted_level,
     add_money,
     give_weapon,
     spawn_vehicle,
@@ -604,6 +653,7 @@ enum item_index : size_t {
     idx_god,
     idx_ammo,
     idx_wanted,
+    idx_wanted_level,
     idx_money,
     idx_weapon,
     idx_spawn,
@@ -616,6 +666,8 @@ constexpr std::array<menu_item, idx_count> items = {{
     {"God mode", action::god_mode, false, "You take no damage. A vehicle you are in can still be damaged."},
     {"Unlimited ammo", action::unlimited_ammo, false, "Your own weapons stop counting down. Nobody else is affected."},
     {"Wanted", action::wanted_mode, true, "The police behave as the game intends."},
+    {"Raise wanted level", action::set_wanted_level, true,
+        "Raises you to the chosen number of stars. It never lowers them. The Wanted row must be on Normal."},
     {"Add money", action::add_money, true, "Adds the chosen amount to your cash. Missions may reject unbelievable sums."},
     {"Give weapon", action::give_weapon, true, "Gives you the chosen weapon."},
     {"Spawn vehicle", action::spawn_vehicle, true, "Spawns the chosen vehicle next to you."},
@@ -2088,13 +2140,78 @@ void never_wanted_score(uintptr_t state) {
     }
 }
 
+// Title thread, inside the caller's __try. Raises only: the score the title asks for the level,
+// written with the title's own steps. Lowering is left to the game and to Never wanted; taking
+// the score away under a running chase left the stars in a state of their own.
+void apply_wanted_level(uintptr_t state, int level) {
+    const int32_t score = title_function<crime_threshold_fn>(crime_threshold_rva)(level);
+    wanted_level_score.store(score, std::memory_order_relaxed);
+    if (score <= 0) {
+        wanted_level_outcome.store(2, std::memory_order_relaxed);
+        return;
+    }
+    if (score <= *reinterpret_cast<const int32_t*>(state + crime_score_offset)) {
+        wanted_level_outcome.store(3, std::memory_order_relaxed);
+        return;
+    }
+    const uintptr_t entity = *reinterpret_cast<const uintptr_t*>(state + 8) & ~static_cast<uintptr_t>(0xF);
+    const int32_t delta = score - *reinterpret_cast<const int32_t*>(state + crime_score_offset);
+    const auto forced_record = title_function<crime_forced_record_fn>(crime_forced_record_rva);
+    uintptr_t record = forced_record(state);
+    if (delta > 0 && !record && entity) {
+        // The crime the title files for this: against the ped, at the ped's place, with no victim
+        // and no witness.
+        alignas(16) uint8_t event[0x200] = {};
+        alignas(16) uint8_t place_in[16];
+        alignas(16) uint8_t place_out[16] = {};
+        title_function<crime_event_construct_fn>(crime_event_construct_rva)(event);
+        title_function<crime_event_fill_fn>(crime_event_fill_rva)(event, forced_crime_kind, entity, 0, 0, 0);
+        std::memcpy(place_in, reinterpret_cast<const void*>(entity + entity_place_offset), sizeof(place_in));
+        title_function<crime_event_place_fn>(crime_event_place_rva)(place_in, place_out);
+        std::memcpy(event + crime_event_place_offset, place_out, sizeof(place_out));
+        uint64_t* flags = reinterpret_cast<uint64_t*>(event + crime_event_flags_offset);
+        *flags = (*flags & ~0x4000040ull) | 0x4000000ull;
+        title_function<crime_event_send_fn>(crime_event_send_rva)(event, 0);
+        record = forced_record(state);
+        wanted_level_filed.store(record ? 1 : 2, std::memory_order_relaxed);
+    }
+    if (delta > 0 && record) {
+        *reinterpret_cast<uint16_t*>(record + crime_record_score_offset) += static_cast<uint16_t>(delta);
+        *reinterpret_cast<uint8_t*>(record + crime_event_flags_offset) |= 4;
+    }
+    title_function<crime_set_score_fn>(crime_set_score_rva)(state, score);
+    const uint32_t* slot = title_function<crime_chase_slot_fn>(crime_chase_slot_rva)(state, crime_chase_slot_main);
+    const uintptr_t chase = slot ? title_function<chase_from_ref_fn>(chase_from_ref_rva)(*slot, 0) : 0;
+    if (chase && chase_sweep_bound
+        && title_function<suspect_entity_fn>(suspect_entity_rva)(
+            *reinterpret_cast<const uint32_t*>(chase + incident_suspect_offset)) == entity) {
+        if (delta > 0 && record) {
+            *reinterpret_cast<uint8_t*>(record + crime_event_flags_offset) |= 2;
+        }
+        title_function<chase_set_score_fn>(chase_set_score_rva)(chase,
+            *reinterpret_cast<const int32_t*>(chase + chase_score_offset) + delta);
+        wanted_level_chase.store(1, std::memory_order_relaxed);
+    } else {
+        wanted_level_chase.store(0, std::memory_order_relaxed);
+    }
+    original_crime_set_level(state, 0);
+    wanted_level_outcome.store(1, std::memory_order_relaxed);
+}
+
 // Title thread, every frame for every crime state.
 void __fastcall crime_publish_detour(uintptr_t block, uintptr_t state) {
     const bool hide = hide_identity.load(std::memory_order_relaxed);
     const bool never = never_wanted.load(std::memory_order_relaxed);
-    if ((hide || never) && state) {
+    const bool asked = wanted_level_request.load(std::memory_order_relaxed) >= 0;
+    if ((hide || never || asked) && state) {
         __try {
             if (crime_state_is_players(state)) {
+                if (asked) {
+                    const int level = wanted_level_request.exchange(-1, std::memory_order_relaxed);
+                    if (level >= 0) {
+                        apply_wanted_level(state, level);
+                    }
+                }
                 if (hide) {
                     hide_identity_frame(state);
                 }
@@ -2161,6 +2278,18 @@ bool bind_wanted() {
             log_line("Cheat Menu: crime deliver code does not match");
         }
     }
+    uint32_t raise_hash = 0x811C9DC5;
+    __try {
+        const uint8_t* code = reinterpret_cast<const uint8_t*>(image_base + crime_raise_rva);
+        for (size_t i = 0; i < crime_raise_size; ++i) {
+            raise_hash = (raise_hash ^ code[i]) * 0x01000193;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        raise_hash = 0;
+    }
+    wanted_level_bound = hooked && level && signature_matches(crime_threshold_signature)
+        && raise_hash == crime_raise_hash;
+    log_line("Cheat Menu: set wanted level %s", wanted_level_bound ? "ready" : "locked");
     return hooked && level;
 }
 
@@ -2264,6 +2393,47 @@ void set_wanted_setting(wanted_setting wanted, int direction) {
 }
 
 // Left/Right stop at the ends; Enter goes round.
+// Enter on the "Set wanted level" row.
+void request_wanted_level() {
+    if (!wanted_level_bound) {
+        set_status(tone::bad, "Set wanted level locked: crime code does not match build 6AF783D4");
+        return;
+    }
+    if (wanted_level_now < 0) {
+        set_status(tone::bad, "No local player yet");
+        return;
+    }
+    if (wanted_level_choice <= wanted_level_now) {
+        set_status(tone::info, "You are at level %d already. This row only raises; Never wanted takes stars away",
+            wanted_level_now);
+        return;
+    }
+    if (wanted_now != wanted_setting::normal) {
+        set_status(tone::bad, "Put the Wanted row on Normal first; its other settings take the stars away again");
+        return;
+    }
+    wanted_level_outcome.store(0, std::memory_order_relaxed);
+    wanted_level_request.store(wanted_level_choice, std::memory_order_relaxed);
+    log_line("Cheat Menu: wanted level %d asked for (now %d, score %d)", wanted_level_choice, wanted_level_now,
+        wanted_score_now);
+}
+
+// Menu thread, every frame: reports what the title thread did with the request.
+void report_wanted_level() {
+    const int outcome = wanted_level_outcome.exchange(0, std::memory_order_relaxed);
+    if (outcome == 1) {
+        set_status(tone::good, "Wanted level raised to %d", wanted_level_choice);
+        log_line("Cheat Menu: wanted level %d applied (score %d, crime filed %d, chase %d)", wanted_level_choice,
+            wanted_level_score.load(std::memory_order_relaxed), wanted_level_filed.exchange(0, std::memory_order_relaxed),
+            wanted_level_chase.load(std::memory_order_relaxed));
+    } else if (outcome == 3) {
+        set_status(tone::info, "Your wanted score is at level %d or above already", wanted_level_choice);
+    } else if (outcome == 2) {
+        set_status(tone::bad, "The game has no wanted level %d", wanted_level_choice);
+        log_line("Cheat Menu: wanted level %d has no score", wanted_level_choice);
+    }
+}
+
 void step_wanted_setting(int direction, bool wrap) {
     int next = static_cast<int>(wanted_now) + (direction < 0 ? -1 : 1);
     if (wrap) {
@@ -2513,6 +2683,9 @@ void adjust_selected(int direction, bool large_step) {
             step_wanted_setting(direction, false);
         }
         break;
+    case idx_wanted_level:
+        wanted_level_choice = std::clamp(wanted_level_choice + direction, 1, wanted_level_max);
+        break;
     case idx_time:
         world_hour = (world_hour + direction + 24) % 24;
         break;
@@ -2551,6 +2724,9 @@ void invoke_selected() {
         break;
     case action::wanted_mode:
         step_wanted_setting(1, true);
+        break;
+    case action::set_wanted_level:
+        request_wanted_level();
         break;
     case action::unlimited_ammo:
         toggle_unlimited_ammo();
@@ -2647,6 +2823,15 @@ void format_row(size_t index, char* label, size_t label_size, char* value, size_
                 : "<  Normal  (level %d)  >", wanted_level_now);
         }
         break;
+    case idx_wanted_level:
+        if (!wanted_level_bound) {
+            std::snprintf(value, value_size, "LOCKED");
+        } else if (wanted_level_now < 0) {
+            std::snprintf(value, value_size, "<  %d  >", wanted_level_choice);
+        } else {
+            std::snprintf(value, value_size, "<  %d  (now %d)  >", wanted_level_choice, wanted_level_now);
+        }
+        break;
     case idx_money: {
         char money[48];
         format_money(money, sizeof(money), money_amount);
@@ -2711,7 +2896,7 @@ bool frame_has_rect(const victory_mod_frame* frame) {
 // Callbacks
 // ---------------------------------------------------------------------------
 
-constexpr const char* mod_version = "0.12.0";
+constexpr const char* mod_version = "0.13.4";
 
 // Shown for a few seconds after the mod is loaded, also with the menu closed. The marker in the
 // process environment outlives the DLL, so a load after the first one is a hot reload (F9).
@@ -2734,6 +2919,7 @@ void VICTORY_MOD_CALL on_frame(const victory_mod_frame* frame) {
     try_bind(delta);
     update_ammo(delta);
     update_wanted();
+    report_wanted_level();
     log_wanted_changes();
     log_chase_notes();
     status_age += delta;

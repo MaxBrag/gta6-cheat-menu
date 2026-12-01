@@ -14,6 +14,7 @@ mods into the game and draws their overlay.
 | God mode (player) | ✅ Blocks the ped damage event for the local player: bullets, falls, explosions, vehicles. The row shows `blocked/seen` hit counters |
 | Unlimited ammo (player) | ✅ Your own weapons stop counting down, clip and reserve. Other peds are not affected, so police still run through their ammunition and reload. The row shows `held/seen` counters |
 | Wanted | 🚧 One row with three settings, see [below](#the-wanted-row). It works with known gaps |
+| Raise wanted level | ✅ Raises you to 1 to 5 stars; the police respond as they do to a real crime. It never lowers the level, and the Wanted row must be on Normal |
 | Teleport to waypoint | ✅ Works across the whole map; the title streams the destination in |
 | Add money | ✅ Cash goes up at once; the HUD shows it on the next purchase |
 | Set time of day | ✅ |
@@ -140,6 +141,21 @@ it):
   which Never wanted blocks and clears (`0x1409B1BA0`).
 - Hide Clothes and Face empties the score before it becomes a level and resets the crime state
   whenever something lands on it. It does not drop crimes or end chases.
+
+**Raise wanted level** repeats what the game's own routine for forcing a minimum wanted score
+does (`0x142DB6770`):
+- It asks the game for the score at which the chosen level starts (`0x1409B1520`). Level 6
+  exists in the code, but the score is capped just under it, so the row stops at 5.
+- With no such crime on record yet, it files one of the kind `0xAF074F6D` against the player
+  (`0x141DD72B0`), with no victim and no witness. Writing the score alone announces the level
+  but draws no stars, because the HUD has no crime or chase to show.
+- It adds the missing score to that crime's record and to a running chase, then writes the score
+  (`0x141ABE650`) and lets the game turn it into a level.
+- The stars start as unconfirmed and turn solid once an officer sees you, as with any crime.
+- The whole routine it copies is hash-checked at load; the row is locked when it does not match.
+
+Lowering is left out on purpose: taking the score away under a running chase left the stars in
+a state of their own. Use Never wanted to lose the police.
 
 ## Known limitations
 
