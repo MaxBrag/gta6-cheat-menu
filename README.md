@@ -13,6 +13,7 @@ mods into the game and draws their overlay.
 |---|---|
 | God mode (player) | ✅ Blocks the ped damage event for the local player: bullets, falls, explosions, vehicles. The row shows `blocked/seen` hit counters |
 | Unlimited ammo (player) | ✅ Your own weapons stop counting down, clip and reserve. Other peds are not affected, so police still run through their ammunition and reload. The row shows `held/seen` counters |
+| Jam their guns | ✅ Everyone else's gun runs dry after its next shot, and reloading puts nothing in. Your own weapons are not affected. It applies to every gun in the game, with no range, and only while it is on. The row shows how many ammo writes it emptied |
 | Wanted | 🚧 One row with three settings, see [below](#the-wanted-row). It works with known gaps |
 | Raise wanted level | ⛔ Hidden for now: it raises you to 1 to 5 stars and the police respond, but it files a crime of its own into the game's records, which is not understood well enough yet. The code is still there, behind `raise_wanted_enabled` in `src/mod.cpp` |
 | Teleport to waypoint | ✅ Works across the whole map; the title streams the destination in |
@@ -124,6 +125,11 @@ waypoint, wallet, world clock, ped damage pipeline) are written up in the SDK's
 player's weapons only. A weapon is the player's when its ammo store (`weapon+0x348`) belongs to
 the player's ped: the store is a part of a larger object whose owner sits just before it
 (`[store - 8]`). Weapons with no store are left alone.
+
+**Jam their guns** uses the same two hooks the other way round: a write for a weapon that is not
+the player's becomes 0. It waits until the player's ped is known, so the player's own weapon is
+never taken for somebody else's. A gun is only emptied when its count next changes, so everyone
+gets one last round.
 
 **The wanted settings** work on the player's crime state (`0x144F68B80` maps a ped handle to
 it):

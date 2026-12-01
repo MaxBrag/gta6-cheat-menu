@@ -563,6 +563,10 @@ uint32_t wanted_reset_wait = 0; // title thread only
 std::atomic<uint32_t> wanted_blocked{0};
 int32_t wanted_last_logged = -2;
 std::atomic<bool> unlimited_ammo{false};
+// Jam their guns: the reverse of unlimited ammo. Every ammo write for a weapon that is not the
+// player's becomes 0, so a gun runs dry with its next shot and a reload puts nothing in.
+std::atomic<bool> jam_guns{false};
+std::atomic<uint32_t> ammo_jammed{0};
 std::atomic<uint32_t> ammo_held{0};      // writes that would have lowered one of the player's counts
 std::atomic<uint32_t> ammo_seen{0};      // setter calls seen while on (any weapon)
 // The player's ped, kept by the menu thread for the hooks on the title thread.
@@ -636,6 +640,7 @@ enum class action {
     teleport,
     god_mode,
     unlimited_ammo,
+    jam_guns,
     wanted_mode,
     set_wanted_level,
     add_money,
@@ -655,6 +660,7 @@ enum item_index : size_t {
     idx_teleport,
     idx_god,
     idx_ammo,
+    idx_jam,
     idx_wanted,
     idx_wanted_level,
     idx_money,
@@ -668,6 +674,8 @@ constexpr std::array<menu_item, idx_count> items = {{
     {"Teleport to waypoint", action::teleport, false, "Moves you to the waypoint placed on the map."},
     {"God mode", action::god_mode, false, "You take no damage. A vehicle you are in can still be damaged."},
     {"Unlimited ammo", action::unlimited_ammo, false, "Your own weapons stop counting down. Nobody else is affected."},
+    {"Jam their guns", action::jam_guns, false,
+        "Everyone else's gun runs dry after its next shot, and reloading does not help. Yours are not affected."},
     {"Wanted", action::wanted_mode, true, "The police behave as the game intends."},
     {"Raise wanted level", action::set_wanted_level, true,
         "Raises you to the chosen number of stars. It never lowers them. The Wanted row must be on Normal."},
@@ -1804,7 +1812,7 @@ bool weapon_is_players(uintptr_t weapon) {
 
 // Menu thread: keeps the player's ped for the check above.
 void update_ammo(float delta) {
-    if (!unlimited_ammo.load(std::memory_order_relaxed)) {
+    if (!unlimited_ammo.load(std::memory_order_relaxed) && !jam_guns.load(std::memory_order_relaxed)) {
         return;
     }
     ammo_ped_timer -= delta;
@@ -1817,12 +1825,24 @@ void update_ammo(float delta) {
 // The value to hand to the title's setter: the present one when ours is on, the weapon is the
 // local player's and the write would lower the count. Faults let the title's value through.
 int32_t held_ammo(uintptr_t weapon, int32_t value, int32_t record, bool total) {
-    if (!unlimited_ammo.load(std::memory_order_relaxed) || !weapon) {
+    const bool unlimited = unlimited_ammo.load(std::memory_order_relaxed);
+    const bool jam = jam_guns.load(std::memory_order_relaxed);
+    if ((!unlimited && !jam) || !weapon) {
         return value;
     }
     ammo_seen.fetch_add(1, std::memory_order_relaxed);
     __try {
         if (!weapon_is_players(weapon)) {
+            // Only once the player's ped is known, so the player's own weapon is never taken for
+            // somebody else's.
+            if (jam && value > 0 && cached_player_ped.load(std::memory_order_relaxed)
+                && *reinterpret_cast<const uintptr_t*>(image_base + local_player_info_rva)) {
+                ammo_jammed.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            return value;
+        }
+        if (!unlimited) {
             return value;
         }
         int32_t now = 0;
@@ -2462,6 +2482,24 @@ void toggle_unlimited_ammo() {
     set_status(tone::good, on ? "Unlimited ammo ON: your own weapons stop counting down" : "Unlimited ammo OFF");
 }
 
+void toggle_jam_guns() {
+    if (!ammo_bound) {
+        set_status(tone::bad, "Jam their guns locked: ammo code does not match build 6AF783D4");
+        return;
+    }
+    const bool on = !jam_guns.load(std::memory_order_relaxed);
+    if (on) {
+        ammo_jammed.store(0, std::memory_order_relaxed);
+        ammo_seen.store(0, std::memory_order_relaxed);
+        ammo_ped_timer = 0.0f;
+    } else {
+        log_line("Cheat Menu: jam their guns off; %u ammo writes emptied of %u seen",
+            ammo_jammed.load(std::memory_order_relaxed), ammo_seen.load(std::memory_order_relaxed));
+    }
+    jam_guns.store(on, std::memory_order_relaxed);
+    set_status(tone::good, on ? "Jam their guns ON: everyone else's gun runs dry" : "Jam their guns OFF");
+}
+
 void refresh_wallet() {
     wallet.valid = false;
     if (!money_bound || money_faulted || !local_player_ped()) {
@@ -2734,6 +2772,9 @@ void invoke_selected() {
     case action::unlimited_ammo:
         toggle_unlimited_ammo();
         break;
+    case action::jam_guns:
+        toggle_jam_guns();
+        break;
     case action::add_money:
         add_money();
         break;
@@ -2805,6 +2846,15 @@ void format_row(size_t index, char* label, size_t label_size, char* value, size_
         } else if (unlimited_ammo.load(std::memory_order_relaxed)) {
             std::snprintf(value, value_size, "ON  (%u/%u held)", ammo_held.load(std::memory_order_relaxed),
                 ammo_seen.load(std::memory_order_relaxed));
+        } else {
+            std::snprintf(value, value_size, "OFF");
+        }
+        break;
+    case idx_jam:
+        if (!ammo_bound) {
+            std::snprintf(value, value_size, "LOCKED");
+        } else if (jam_guns.load(std::memory_order_relaxed)) {
+            std::snprintf(value, value_size, "ON  (%u emptied)", ammo_jammed.load(std::memory_order_relaxed));
         } else {
             std::snprintf(value, value_size, "OFF");
         }
@@ -2899,7 +2949,7 @@ bool frame_has_rect(const victory_mod_frame* frame) {
 // Callbacks
 // ---------------------------------------------------------------------------
 
-constexpr const char* mod_version = "0.13.5";
+constexpr const char* mod_version = "0.15.0";
 
 // Shown for a few seconds after the mod is loaded, also with the menu closed. The marker in the
 // process environment outlives the DLL, so a load after the first one is a hot reload (F9).
@@ -3112,6 +3162,7 @@ void VICTORY_MOD_CALL on_frame(const victory_mod_frame* frame) {
 void VICTORY_MOD_CALL on_unload() {
     spawn_pending.store(false, std::memory_order_release); // hooks stay live until the host removes them
     unlimited_ammo.store(false, std::memory_order_relaxed); // the hooks pass everything through
+    jam_guns.store(false, std::memory_order_relaxed);
     never_wanted.store(false, std::memory_order_relaxed);
     hide_identity.store(false, std::memory_order_relaxed);
     wanted_now = wanted_setting::normal;
