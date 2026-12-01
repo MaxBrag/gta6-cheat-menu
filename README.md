@@ -14,7 +14,7 @@ mods into the game and draws their overlay.
 | God mode (player) | ✅ Blocks the ped damage event for the local player: bullets, falls, explosions, vehicles. The row shows `blocked/seen` hit counters |
 | Unlimited ammo (player) | ✅ Your own weapons stop counting down, clip and reserve. Other peds are not affected, so police still run through their ammunition and reload. The row shows `held/seen` counters |
 | Wanted | 🚧 One row with three settings, see [below](#the-wanted-row). It works with known gaps |
-| Raise wanted level | ✅ Raises you to 1 to 5 stars; the police respond as they do to a real crime. It never lowers the level, and the Wanted row must be on Normal |
+| Raise wanted level | ⛔ Hidden for now: it raises you to 1 to 5 stars and the police respond, but it files a crime of its own into the game's records, which is not understood well enough yet. The code is still there, behind `raise_wanted_enabled` in `src/mod.cpp` |
 | Teleport to waypoint | ✅ Works across the whole map; the title streams the destination in |
 | Add money | ✅ Cash goes up at once; the HUD shows it on the next purchase |
 | Set time of day | ✅ |

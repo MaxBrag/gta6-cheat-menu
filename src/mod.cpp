@@ -103,6 +103,9 @@ constexpr float spawn_clearance = 5.0f; // never drop a vehicle within this of a
 // Off: create + register never inserts the vehicle into the world, and the title crashes a little
 // later. While off, the row is hidden and no vehicle hook is installed.
 constexpr bool vehicle_spawn_enabled = false;
+// Raise wanted level works, but files a crime of its own into the title's records. Hidden until
+// that is better understood.
+constexpr bool raise_wanted_enabled = false;
 
 // Weapons are inventory items (kind E68A4A98). The title gives NPCs weapons through loadouts:
 // give_loadout(&out, entity, loadout id, reason, 0, 0, callback, callback, callback) looks the
@@ -675,7 +678,7 @@ constexpr std::array<menu_item, idx_count> items = {{
 }};
 
 bool row_visible(size_t index) {
-    return index != idx_spawn || vehicle_spawn_enabled;
+    return (index != idx_spawn || vehicle_spawn_enabled) && (index != idx_wanted_level || raise_wanted_enabled);
 }
 
 size_t visible_row_count() {
@@ -2896,7 +2899,7 @@ bool frame_has_rect(const victory_mod_frame* frame) {
 // Callbacks
 // ---------------------------------------------------------------------------
 
-constexpr const char* mod_version = "0.13.4";
+constexpr const char* mod_version = "0.13.5";
 
 // Shown for a few seconds after the mod is loaded, also with the menu closed. The marker in the
 // process environment outlives the DLL, so a load after the first one is a hot reload (F9).
